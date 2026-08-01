@@ -1,0 +1,140 @@
+version: "3.9"
+
+x-env-common: &env-common
+  SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+  DB_HOST: db
+  REDIS_URL: redis://redis:6379/1
+  DB_NAME: factoryos
+  DB_USER: factoryos
+  DB_PASSWORD: ${DB_PASSWORD:-factoryos}
+  CORS_ALLOWED_ORIGINS: http://87.107.146.212:9090
+  CSRF_TRUSTED_ORIGINS: http://87.107.146.212:9090
+  ALLOWED_HOSTS: 87.107.146.212,localhost,127.0.0.1
+  DJANGO_SETTINGS_MODULE: config.settings.production
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: factoryos
+      POSTGRES_USER: factoryos
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-factoryos}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U factoryos"]
+      interval: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      <<: *env-common
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - staticfiles:/app/staticfiles
+      - mediafiles:/app/media
+    command: sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput"
+    restart: "no"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      <<: *env-common
+      SECURE_SSL_REDIRECT: "False"
+      SESSION_COOKIE_SECURE: "False"
+      CSRF_COOKIE_SECURE: "False"
+      SECURE_HSTS_SECONDS: "0"
+      SECURE_HSTS_INCLUDE_SUBDOMAINS: "False"
+      SECURE_HSTS_PRELOAD: "False"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - staticfiles:/app/staticfiles
+      - mediafiles:/app/media
+    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 4
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      <<: *env-common
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: celery -A config worker -l info
+    restart: unless-stopped
+
+  beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      <<: *env-common
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: celery -A config beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://87.107.146.212:9090
+        NEXT_PUBLIC_APP_NAME: FactoryOS
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: http://87.107.146.212:9090
+      NEXT_PUBLIC_APP_NAME: FactoryOS
+      NEXT_TELEMETRY_DISABLED: 1
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "9090:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - staticfiles:/static:ro
+      - mediafiles:/media:ro
+    depends_on:
+      - api
+      - frontend
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  staticfiles:
+  mediafiles:
